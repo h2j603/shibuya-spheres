@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>세 개의 구 — Pd · ORCA · IanniX</title>
+<meta name="description" content="같은 시부야케이를 세 창작 도구(Pure Data · ORCA · IanniX)가 각자의 구로. 브라우저에서 실시간 합성·공전.">
+<style>
+  :root{
+    --bg:#000; --ink:#f4f8ff; --dim:#7f8aa6; --wire:#2b3550; --accent:#ffb347;
+    --mono:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;background:var(--bg);color:var(--ink);
+    font-family:var(--mono);overflow:hidden;-webkit-tap-highlight-color:transparent}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+  .hud{position:fixed;inset:0;pointer-events:none;display:flex;flex-direction:column;
+    justify-content:space-between;padding:clamp(16px,3.4vw,32px)}
+  .eyebrow{font-size:11px;letter-spacing:.28em;text-transform:uppercase;color:var(--dim)}
+  .title{font-size:clamp(15px,2.3vw,20px);letter-spacing:.02em;font-weight:600;margin-top:6px}
+  .legend{display:flex;gap:16px;margin-top:12px;flex-wrap:wrap}
+  .legend span{font-size:11px;letter-spacing:.08em;color:var(--dim);display:flex;align-items:center;gap:6px}
+  .dot{width:8px;height:8px;border-radius:50%}
+  .bottom{display:flex;align-items:flex-end;justify-content:space-between;gap:16px}
+  button{pointer-events:auto;font-family:var(--mono);font-size:13px;letter-spacing:.06em;
+    color:var(--ink);background:transparent;border:1px solid #2a3550;border-radius:999px;
+    padding:11px 22px;cursor:pointer;transition:border-color .2s,color .2s,background .2s,box-shadow .2s}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  button.on{border-color:var(--accent);color:#0a0a0a;background:var(--accent);box-shadow:0 0 24px -4px var(--accent)}
+  .meta{text-align:right;font-size:11px;line-height:1.7;letter-spacing:.06em;color:var(--dim);
+    font-variant-numeric:tabular-nums}
+  .meta b{color:var(--ink);font-weight:600}
+  @media (max-width:560px){ .meta{display:none} }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud">
+  <div>
+    <div class="eyebrow">Pure Data · ORCA · IanniX</div>
+    <div class="title">같은 곡, 세 개의 구</div>
+    <div class="legend">
+      <span><i class="dot" style="background:#ffb347"></i>Pure Data</span>
+      <span><i class="dot" style="background:#5bc4e0"></i>ORCA</span>
+      <span><i class="dot" style="background:#e05bd0"></i>IanniX</span>
+    </div>
+  </div>
+  <div class="bottom">
+    <button id="play" aria-pressed="false">▶ 재생</button>
+    <div class="meta"><div><b id="chordName">Cmaj7</b></div><div>124 BPM · 시부야케이</div></div>
+  </div>
+</div>
+<script>
+(async function(){
+  "use strict";
+  const PROG8=[[0,4,7,11],[9,12,16,19],[2,5,9,12],[7,11,14,17],
+               [4,7,11,14],[9,13,16,19],[2,5,9,12],[7,11,14,17]];
+  const CH=["Cmaj7","Am7","Dm7","G7","Em7","A7","Dm7","G7"];
+  const NOTE=["C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B"];
+  const ARP_BASE=72,BASS_BASE=36,PAD_BASE=60,BELL_BASE=84;
+  const mtof=m=>440*Math.pow(2,(m-69)/12);
+  function hsv(h,s,v){h=((h%1)+1)%1;const i=Math.floor(h*6)%6,f=h*6-Math.floor(h*6);
+    const p=v*(1-s),q=v*(1-s*f),t=v*(1-s*(1-f));
+    const c=[[v,t,p],[q,v,p],[p,v,t],[p,q,v],[t,p,v],[v,p,q]][i];
+    return "rgb("+(c[0]*255|0)+","+(c[1]*255|0)+","+(c[2]*255|0)+")";}
+  const PC=i=>hsv(i/12,0.55,1), PCB=i=>hsv(i/12,0.28,1);
+
+  // 데이터 로드
+  const [pd,orca]=await Promise.all([
+    fetch("pd_data.json").then(r=>r.json()),
+    fetch("orca_data.json").then(r=>r.json())
+  ]);
+  // IanniX 노트(계산)
+  const IX=[];
+  for(let c=0;c<8;c++){const t=PROG8[c].slice().sort((a,b)=>a-b);
+    for(let j=0;j<4;j++) IX.push({u:c/8,v:0.30+0.40*(j/3),midi:ARP_BASE+t[j]});}
+  const IXB=[]; for(let c=0;c<8;c++) IXB.push({u:c/8,v:0.5,midi:BASS_BASE+PROG8[c][0]});
+
+  // 기하
+  function spos(u,v,r){r=r||1;const lo=u*2*Math.PI,la=(v-0.5)*Math.PI;
+    return [r*Math.cos(la)*Math.cos(lo),r*Math.sin(la),r*Math.cos(la)*Math.sin(lo)];}
+  const rY=(p,a)=>{const c=Math.cos(a),s=Math.sin(a);return[p[0]*c+p[2]*s,p[1],-p[0]*s+p[2]*c];};
+  const rX=(p,a)=>{const c=Math.cos(a),s=Math.sin(a);return[p[0],p[1]*c-p[2]*s,p[1]*s+p[2]*c];};
+  function orcaColor(ch){
+    if(ch==="*")return"#ff5b5b"; if("CD".includes(ch))return"#5bc4e0";
+    if(":=".includes(ch))return"#ffb347"; if("NSEWZ".includes(ch))return"#95e07f";
+    if("0123456789".includes(ch))return"#fbf7ea"; return"#7b8698";}
+
+  const cv=document.getElementById("c"),ctx=cv.getContext("2d");
+  let W,H,DPR;
+  function resize(){DPR=Math.min(2,devicePixelRatio||1);W=cv.clientWidth;H=cv.clientHeight;
+    cv.width=W*DPR;cv.height=H*DPR;ctx.setTransform(DPR,0,0,DPR,0,0);}
+  addEventListener("resize",resize);resize();
+
+  // 궤도 파라미터
+  const CAM=4.4,RORB=1.5,OTILT=22*Math.PI/180,STILT=16*Math.PI/180;
+  let orbitPhase=0, dragX=0, dragging=false,px=0,py=0;
+  cv.addEventListener("pointerdown",e=>{dragging=true;px=e.clientX;cv.setPointerCapture(e.pointerId);});
+  cv.addEventListener("pointermove",e=>{if(dragging){dragX+=(e.clientX-px)*0.006;px=e.clientX;}});
+  cv.addEventListener("pointerup",()=>dragging=false);
+  cv.addEventListener("pointercancel",()=>dragging=false);
+
+  // ── 오디오 ──
+  let ac,master,playing=false,step=0,nextT=0,timer=null;
+  const EI=60/124/2, vq=[]; let activeK=-1,flashAt=-9,energy=0;
+  function initA(){ac=new (window.AudioContext||window.webkitAudioContext)();
+    master=ac.createGain();master.gain.value=0.8;
+    const c=ac.createDynamicsCompressor();c.threshold.value=-14;c.ratio.value=4;
+    master.connect(c).connect(ac.destination);}
+  function ev(g,t,a,pk,d){g.gain.setValueAtTime(1e-4,t);g.gain.linearRampToValueAtTime(pk,t+a);
+    g.gain.exponentialRampToValueAtTime(8e-4,t+d);}
+  function vibe(t,f){const o=ac.createOscillator();o.type="sine";o.frequency.value=f;
+    const g=ac.createGain();ev(g,t,0.004,0.3,0.5);
+    const l=ac.createOscillator();l.frequency.value=5.5;const lg=ac.createGain();lg.gain.value=0.1;
+    l.connect(lg);lg.connect(g.gain);l.start(t);l.stop(t+0.5);
+    o.connect(g);g.connect(master);o.start(t);o.stop(t+0.5);}
+  function bass(t,f){const o=ac.createOscillator();o.type="sine";
+    o.frequency.setValueAtTime(f*1.6,t);o.frequency.exponentialRampToValueAtTime(f,t+0.05);
+    const g=ac.createGain();ev(g,t,0.005,0.48,1.5);
+    const lp=ac.createBiquadFilter();lp.type="lowpass";lp.frequency.value=2500;
+    o.connect(g);g.connect(lp);lp.connect(master);o.start(t);o.stop(t+1.6);}
+  function pad(t,fs){fs.forEach(f=>{const o=ac.createOscillator();o.type="sine";o.frequency.value=f;
+    const g=ac.createGain();g.gain.setValueAtTime(1e-4,t);g.gain.linearRampToValueAtTime(0.05,t+0.04);
+    g.gain.linearRampToValueAtTime(1e-4,t+0.85);o.connect(g);g.connect(master);o.start(t);o.stop(t+0.9);});}
+  function bell(t,f){const o=ac.createOscillator();o.type="sine";o.frequency.value=f;
+    const g=ac.createGain();ev(g,t,0.002,0.14,0.5);o.connect(g);g.connect(master);o.start(t);o.stop(t+0.5);}
+  function sstep(k,t){const ch=Math.floor(k/4)%8,j=k%4,to=PROG8[ch].slice().sort((a,b)=>a-b);
+    vibe(t,mtof(ARP_BASE+to[j]));
+    if(j===0){bass(t,mtof(BASS_BASE+PROG8[ch][0]));pad(t,[0,1,2].map(x=>mtof(PAD_BASE+PROG8[ch][x])));}
+    if(Math.random()<0.2)bell(t,mtof(BELL_BASE+to[(Math.random()*4)|0]));
+    vq.push({k:k%32,t,big:j===0});}
+  function sched(){while(nextT<ac.currentTime+0.12){sstep(step,nextT);nextT+=EI;step++;}}
+  function toggle(){if(!ac)initA();if(ac.state==="suspended")ac.resume();playing=!playing;
+    const b=document.getElementById("play");
+    if(playing){nextT=ac.currentTime+0.08;step=0;timer=setInterval(sched,25);
+      b.textContent="❚❚ 정지";b.classList.add("on");b.setAttribute("aria-pressed","true");}
+    else{clearInterval(timer);b.textContent="▶ 재생";b.classList.remove("on");b.setAttribute("aria-pressed","false");}}
+  document.getElementById("play").addEventListener("click",toggle);
+
+  // ── 구 렌더 ──
+  function project(p3,cx,cy,sc,spin){
+    let p=rY(p3,spin);p=rX(p,STILT);const z=p[2],f=z<CAM?CAM/(CAM-z):5;
+    return [cx+p[0]*f*sc,cy-p[1]*f*sc,f,z];}
+  function wire(cx,cy,sc,spin){
+    ctx.lineWidth=1;ctx.strokeStyle="rgba(43,53,80,0.5)";
+    for(const v of[0.25,0.5,0.75]){ctx.beginPath();
+      for(let a=0;a<=48;a++){const P=project(spos(a/48,v),cx,cy,sc,spin);a?ctx.lineTo(P[0],P[1]):ctx.moveTo(P[0],P[1]);}ctx.stroke();}
+  }
+  function drawPd(cx,cy,sc,spin){
+    const pos=pd.nodes.map(n=>project(spos(n.u,n.v),cx,cy,sc,spin));
+    // 코드
+    pd.cords.forEach(c=>{const a=pos[c.s],b=pos[c.d];const dep=(a[2]+b[2])/2;
+      if(c.sig){ctx.strokeStyle=pd.nodes[c.s].c;ctx.globalAlpha=(0.35+0.5*energy)*Math.min(1,dep*0.8);ctx.lineWidth=(0.5+1.4*energy)*dep;}
+      else{ctx.strokeStyle="#4a5060";ctx.globalAlpha=0.28*Math.min(1,dep*0.7);ctx.lineWidth=0.7*dep;}
+      ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();});
+    ctx.globalAlpha=1;
+    // 노드 라벨
+    const ord=pd.nodes.map((n,i)=>i).sort((i,j)=>pos[i][2]-pos[j][2]);
+    for(const i of ord){const n=pd.nodes[i],P=pos[i],fsz=(11+3*(n.sig?energy:0))*P[2];
+      ctx.font="600 "+fsz.toFixed(1)+"px "+getComputedStyle(document.body).fontFamily;
+      ctx.textAlign="center";ctx.textBaseline="middle";
+      ctx.globalAlpha=Math.max(0.2,Math.min(1,P[2]*0.85));ctx.fillStyle=n.c;
+      ctx.fillText(n.l,P[0],P[1]);}
+    ctx.globalAlpha=1;
+  }
+  function drawOrca(cx,cy,sc,spin,frameIdx){
+    const g=orca.frames[frameIdx%orca.frames.length],prev=orca.frames[(frameIdx-1+orca.frames.length)%orca.frames.length];
+    const w=orca.w,h=orca.h,items=[];
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++){const ch=g[y*w+x];if(ch===" "||ch===".")continue;
+      const P=project(spos(x/(w-1),y/(h-1)),cx,cy,sc,spin);
+      const changed=(ch==="*")||(prev[y*w+x]!==ch);items.push([P[2],P,ch,changed]);}
+    items.sort((a,b)=>a[0]-b[0]);
+    for(const[z,P,ch, chg] of items){const fsz=13*P[2];
+      ctx.font="700 "+fsz.toFixed(1)+"px "+getComputedStyle(document.body).fontFamily;
+      ctx.textAlign="center";ctx.textBaseline="middle";
+      ctx.globalAlpha=Math.max(0.22,Math.min(1,P[2]*0.9))*(chg?1:0.7);
+      ctx.fillStyle=orcaColor(ch);
+      if(chg){ctx.shadowBlur=10;ctx.shadowColor=orcaColor(ch);}
+      ctx.fillText(ch,P[0],P[1]);ctx.shadowBlur=0;}
+    ctx.globalAlpha=1;
+  }
+  function drawIannix(cx,cy,sc,spin){
+    wire(cx,cy,sc,spin);
+    const fl=Math.max(0,1-(performance.now()-flashAt)/420);
+    const items=[];
+    IX.forEach((n,i)=>{const P=project(spos(n.u,n.v),cx,cy,sc,spin);items.push([P[2],P,n,i,"a"]);});
+    IXB.forEach((n,i)=>{const P=project(spos(n.u,0.5,1.01),cx,cy,sc,spin);items.push([P[2],P,n,i,"b"]);});
+    items.sort((a,b)=>a[0]-b[0]);
+    for(const[z,P,n,i,tp] of items){
+      if(tp==="b"){const on=activeK>=0&&Math.floor(activeK/4)===i,gg=on?fl:0;
+        ctx.beginPath();ctx.arc(P[0],P[1],(2+6*gg)*P[2],0,7);
+        ctx.fillStyle="rgba(149,224,127,"+(0.3+0.6*gg)+")";ctx.fill();continue;}
+      const on=i===activeK,gg=on?fl:0,fsz=(12+9*gg)*P[2];
+      ctx.font="600 "+fsz.toFixed(1)+"px "+getComputedStyle(document.body).fontFamily;
+      ctx.textAlign="center";ctx.textBaseline="middle";
+      ctx.globalAlpha=Math.max(0.25,Math.min(1,P[2]*0.9))*(0.6+0.4*gg);
+      ctx.fillStyle=on?PCB(n.midi%12):PC(n.midi%12);
+      if(gg>0.05){ctx.shadowBlur=14;ctx.shadowColor=PC(n.midi%12);}
+      ctx.fillText(NOTE[n.midi%12],P[0],P[1]);ctx.shadowBlur=0;}
+    ctx.globalAlpha=1;
+    if(activeK>=0){const n=IX[activeK],P=project(spos(n.u,n.v),cx,cy,sc,spin);
+      ctx.beginPath();ctx.arc(P[0],P[1],9*P[2],0,7);ctx.strokeStyle="rgba(244,248,255,0.9)";
+      ctx.lineWidth=1.6;ctx.stroke();}
+  }
+  const DRAW=[drawPd,drawOrca,drawIannix];
+  const SPHERE_R=[1.55,1.55,2.0];
+
+  let last=performance.now(),selfSpin=0,orcaFrame=0,frac=0;
+  function frame(now){
+    const dt=Math.min(0.05,(now-last)/1000);last=now;
+    orbitPhase+=dt*0.5; selfSpin+=dt*0.4; energy*=Math.pow(0.5,dt/0.18);
+    // 오디오 위치
+    if(ac){const tn=ac.currentTime;
+      while(vq.length&&vq[0].t<=tn){const e=vq.shift();activeK=e.k;flashAt=now;energy=e.big?1:0.7;
+        document.getElementById("chordName").textContent=CH[Math.floor(activeK/4)%8];}
+    }
+    frac+=dt; if(frac>60/124/2){frac=0;orcaFrame++;}   // 8분음표마다 ORCA 진행
+
+    ctx.clearRect(0,0,W,H);
+    const cx0=W/2,cy0=H/2,orbScale=Math.min(W,H)*0.26,dispBase=Math.min(W,H)*0.125;
+    const layers=[];
+    for(let k=0;k<3;k++){const th=orbitPhase+dragX+k*2*Math.PI/3;
+      let x=RORB*Math.cos(th),z=RORB*Math.sin(th);
+      let y1=-z*Math.sin(OTILT),z1=z*Math.cos(OTILT);
+      const f=CAM/(CAM-z1);
+      layers.push({z1,k,cx:cx0+x*f*orbScale,cy:cy0-y1*f*orbScale,sc:dispBase*f*(SPHERE_R[k]/1.7)});}
+    layers.sort((a,b)=>a.z1-b.z1);
+    for(const L of layers){
+      if(L.k===1) DRAW[1](L.cx,L.cy,L.sc,selfSpin,orcaFrame);
+      else DRAW[L.k](L.cx,L.cy,L.sc,selfSpin);
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
